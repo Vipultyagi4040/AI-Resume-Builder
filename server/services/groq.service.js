@@ -1,10 +1,19 @@
 const axios = require('axios');
-const { generateToken } = require('../utils/generateToken');
+
+const DEFAULT_MODELS = [
+  'openai/gpt-oss-120b',
+  'qwen/qwen3.8-27b',
+  'openai/gpt-oss-20b',
+];
 
 class GroqService {
   constructor() {
     this.apiKey = process.env.GROQ_API_KEY;
     this.apiUrl = 'https://api.groq.com/openai/v1/chat/completions';
+    this.models = [
+      ...(process.env.GROQ_MODEL ? [process.env.GROQ_MODEL.trim()] : []),
+      ...DEFAULT_MODELS,
+    ].filter((model, index, list) => model && list.indexOf(model) === index);
   }
 
   ensureApiKey() {
@@ -13,49 +22,76 @@ class GroqService {
     }
   }
 
-  async chatCompletion(prompt, temperature = 0.7, maxTokens = 2048) {
+  parseJsonContent(content) {
+    const withoutThink = content.replace(/<think>[\s\S]*?<\/think>/gi, '').trim();
+    const cleaned = withoutThink.replace(/```json/gi, '').replace(/```/g, '').trim();
+    try {
+      return JSON.parse(cleaned);
+    } catch {
+      const start = cleaned.indexOf('{');
+      const end = cleaned.lastIndexOf('}');
+      if (start !== -1 && end > start) {
+        return JSON.parse(cleaned.slice(start, end + 1));
+      }
+      throw new Error('Groq API returned invalid JSON');
+    }
+  }
+
+  async chatCompletion(prompt, temperature = 0.7, maxTokens = 4096) {
     this.ensureApiKey();
 
-    try {
-      const response = await axios.post(
-        this.apiUrl,
-        {
-          model: 'llama-3.3-70b-versatile',
-          messages: [{ role: 'user', content: prompt }],
-          temperature,
-          max_tokens: maxTokens,
-        },
-        {
-          headers: {
-            Authorization: `Bearer ${this.apiKey}`,
-            'Content-Type': 'application/json',
+    let lastError = null;
+    for (const model of this.models) {
+      try {
+        const response = await axios.post(
+          this.apiUrl,
+          {
+            model,
+            messages: [{ role: 'user', content: prompt }],
+            temperature,
+            max_tokens: maxTokens,
+            response_format: { type: 'json_object' },
           },
+          {
+            headers: {
+              Authorization: `Bearer ${this.apiKey}`,
+              'Content-Type': 'application/json',
+            },
+            timeout: 30000,
+          }
+        );
+
+        if (response.status < 200 || response.status >= 300) {
+          throw new Error(`Groq API error: ${response.status}`);
         }
-      );
 
-      if (response.status < 200 || response.status >= 300) {
-        throw new Error(`Groq API error: ${response.status}`);
-      }
+        const choices = response.data?.choices;
+        if (!choices || choices.length === 0) {
+          throw new Error('Groq API returned no choices');
+        }
 
-      const choices = response.data?.choices;
-      if (!choices || choices.length === 0) {
-        throw new Error('Groq API returned no choices');
-      }
+        const content = choices[0]?.message?.content;
+        if (!content) {
+          throw new Error('Groq API returned no content');
+        }
 
-      const content = choices[0]?.message?.content;
-      if (!content) {
-        throw new Error('Groq API returned no content');
-      }
+        return this.parseJsonContent(content);
+      } catch (error) {
+        lastError = error;
+        const apiMessage = error.response?.data?.error?.message || error.message;
+        console.error(`Groq API failed (${model}):`, apiMessage);
 
-      const cleaned = content.replace(/```json/g, '').replace(/```/g, '').trim();
-      return JSON.parse(cleaned);
-    } catch (error) {
-      console.error('Groq API failed:', error.message);
-      if (error.response?.status === 429) {
-        throw new Error('Rate limit exceeded. Please try again after some time.');
+        if (error.response?.status === 401) {
+          throw new Error('Groq API authentication failed. Check GROQ_API_KEY.');
+        }
       }
-      throw new Error(`Groq generation failed: ${error.message}`);
     }
+
+    if (lastError?.response?.status === 429) {
+      throw new Error('Rate limit exceeded. Please try again after some time.');
+    }
+    const detail = lastError?.response?.data?.error?.message || lastError?.message || 'Unknown error';
+    throw new Error(`Groq generation failed: ${detail}`);
   }
 
   generateResume(userDescription) {
@@ -88,7 +124,7 @@ Return ONLY valid JSON. No markdown. No explanation.
 
 User Description: ${userDescription}`;
 
-    return this.chatCompletion(prompt, 0.7, 2048);
+    return this.chatCompletion(prompt, 0.7, 4096);
   }
 
   generateInterviewQuestions(skills) {
@@ -116,7 +152,7 @@ Requirements:
 - Keep answers practical, concise, and interview-ready.
 - No markdown. No extra text.`;
 
-    return this.chatCompletion(prompt, 0.6, 2200);
+    return this.chatCompletion(prompt, 0.6, 4096);
   }
 }
 

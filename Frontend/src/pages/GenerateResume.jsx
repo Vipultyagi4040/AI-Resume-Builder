@@ -132,13 +132,17 @@ const GenerateResume = () => {
     try {
       setLoading(true);
       const responseData = await generateResume(description.trim());
+      if (!responseData?.data) {
+        throw new Error("Invalid resume response from server");
+      }
       const normalized = normalizeResumeData(responseData.data);
       reset(normalized);
       setResumeData(normalized);
       setStep("form");
       toast.success("Resume generated successfully");
     } catch (error) {
-      toast.error("Failed to generate resume");
+      const message = error?.response?.data?.message || error?.message || "Failed to generate resume";
+      toast.error(message);
     } finally {
       setLoading(false);
     }
